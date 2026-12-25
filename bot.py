@@ -57,7 +57,7 @@ AUTHORIZED_USER_ID = int(os.getenv("AUTHORIZED_USER_ID", "0").strip().strip('"')
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "./downloads").strip().strip('"').strip("'"))
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip().strip('"').strip("'")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
-BOT_VERSION = "v4.1-x-vxtwitter-fallback-and-media-validation"
+BOT_VERSION = "v4.2-disk-cleanup-and-no-partial-uploads"
 
 DB_PATH = Path("archive.db")
 
@@ -1545,10 +1545,53 @@ def is_valid_media_file(fpath: Path, check_ext: bool = True) -> bool:
         if ext in IMAGE_EXTS:
             return is_img_magic
         if ext in VIDEO_EXTS:
-            return is_vid_magic
+            if not is_vid_magic:
+                return False
+            if shutil.which("ffprobe"):
+                meta = get_video_metadata(str(fpath))
+                if not meta or meta.get("duration", 0) <= 0:
+                    logger.warning(f"Rejected video {fpath.name}: invalid or 0.0s duration (incomplete/corrupted file)")
+                    return False
+            return True
         return False
     except Exception:
         return False
+
+
+def cleanup_downloads_dir(max_age_sec: int = 0) -> None:
+    """Remove stale request directories and temporary files from DOWNLOAD_DIR (and /tmp/telegram-bot-api on startup)."""
+    now = time.time()
+    removed = 0
+    try:
+        if DOWNLOAD_DIR.exists():
+            for entry in DOWNLOAD_DIR.iterdir():
+                try:
+                    if max_age_sec > 0 and (now - entry.stat().st_mtime) < max_age_sec:
+                        continue
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                        removed += 1
+                    elif entry.is_file():
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                except Exception:
+                    pass
+        tmp_tg = Path("/tmp/telegram-bot-api")
+        if tmp_tg.exists():
+            for entry in tmp_tg.iterdir():
+                try:
+                    if max_age_sec > 0 and (now - entry.stat().st_mtime) < max_age_sec:
+                        continue
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        free_mb = shutil.disk_usage(DOWNLOAD_DIR).free / (1024 * 1024)
+        logger.info(f"[cleanup] Removed {removed} stale item(s) from {DOWNLOAD_DIR}. Free disk space: {free_mb:.1f}MB")
+    except Exception as e:
+        logger.warning(f"[cleanup] Error during disk cleanup: {e}")
 
 
 def _download_direct_url(url: str, dest: Path, timeout: int = 300, progress_cb=None) -> bool:
@@ -1679,17 +1722,38 @@ def download_image_ytdlp(image_url: str, download_path: Path, idx: int, progress
         ]
     cmd += get_cookie_args() + ["-o", str(fpath), image_url]
 
+    proc_ok = False
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if proc.returncode != 0 and proc.stderr.strip():
+        proc_ok = (proc.returncode == 0)
+        if not proc_ok and proc.stderr.strip():
             logger.error(f"Download stderr: {proc.stderr.strip()[:500]}")
     except Exception as e:
         logger.error(f"Download exception: {e}")
 
+    if not proc_ok:
+        for f in download_path.iterdir():
+            if f.name.startswith(f"{idx:05d}.") and f.is_file():
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+        return None
+
     for f in download_path.iterdir():
-        if f.name.startswith(f"{idx:05d}.") and f.is_file() and not f.name.endswith(".info.json") and f.stat().st_size > 0:
+        if (
+            f.name.startswith(f"{idx:05d}.")
+            and f.is_file()
+            and not f.name.endswith((".info.json", ".part", ".ytdl", ".temp", ".tmp"))
+            and f.stat().st_size > 0
+        ):
             fixed_f = fix_media_file_extension(f)
-            return str(fixed_f)
+            if is_valid_media_file(fixed_f):
+                return str(fixed_f)
+            try:
+                fixed_f.unlink()
+            except Exception:
+                pass
     return None
 
 
@@ -4454,6 +4518,18 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, force_u
         status_msg = await context.bot.send_message(chat_id=chat_id, text=status_text, reply_markup=cancel_keyboard)
     status_id = status_msg.message_id
 
+    try:
+        if shutil.disk_usage(DOWNLOAD_DIR).free < 100 * 1024 * 1024:
+            cleanup_downloads_dir(max_age_sec=600)
+        if shutil.disk_usage(DOWNLOAD_DIR).free < 20 * 1024 * 1024:
+            await update.effective_message.reply_text(
+                "⚠️ مساحة التخزين على السيرفر ممتلئة حالياً (No space left on device).\n"
+                "تم محاولة تنظيف الملفات المؤقتة لكن المساحة المتاحة لا تكفي للتحميل."
+            )
+            return
+    except Exception:
+        pass
+
     req_dir = DOWNLOAD_DIR / f"req_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
     req_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4723,6 +4799,7 @@ def main():
         raise ValueError("BOT_TOKEN not set in .env file")
 
     init_db()
+    cleanup_downloads_dir(max_age_sec=0)
 
     from telegram.request import HTTPXRequest
 

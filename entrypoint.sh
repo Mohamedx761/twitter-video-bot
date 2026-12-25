@@ -2,6 +2,8 @@
 set -e
 
 LOCAL_PORT="8081"
+mkdir -p /var/lib/telegram-bot-api /tmp/telegram-bot-api
+rm -rf /tmp/telegram-bot-api/* 2>/dev/null || true
 CLEAN_API_ID=$(echo "${TELEGRAM_API_ID:-}" | tr -d ' "\r\n')
 CLEAN_API_HASH=$(echo "${TELEGRAM_API_HASH:-}" | tr -d ' "\r\n')
 
