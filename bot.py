@@ -57,7 +57,7 @@ AUTHORIZED_USER_ID = int(os.getenv("AUTHORIZED_USER_ID", "0").strip().strip('"')
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "./downloads").strip().strip('"').strip("'"))
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip().strip('"').strip("'")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
-BOT_VERSION = "v4.0-tiktok-robust-extractor-and-1gb-split-verified"
+BOT_VERSION = "v4.1-x-vxtwitter-fallback-and-media-validation"
 
 DB_PATH = Path("archive.db")
 
@@ -1512,6 +1512,45 @@ def convert_webp_to_jpg(fpath: Path) -> Path:
     return fpath
 
 
+def is_valid_media_file(fpath: Path, check_ext: bool = True) -> bool:
+    """Verify a downloaded file is genuinely an image or video (not empty, HTML error page, or JSON)."""
+    try:
+        if not fpath.exists() or not fpath.is_file():
+            return False
+        if fpath.stat().st_size < 256:
+            return False
+        with open(fpath, "rb") as f:
+            header = f.read(64)
+        low_hdr = header.lstrip().lower()
+        if low_hdr.startswith((b"<!doctype", b"<html", b"<head", b"<?xml", b"{", b"[")):
+            return False
+
+        is_img_magic = (
+            header.startswith(b"\xff\xd8\xff")
+            or header.startswith(b"\x89PNG\r\n\x1a\n")
+            or (header.startswith(b"RIFF") and header[8:12] == b"WEBP")
+            or header.startswith(b"GIF87a")
+            or header.startswith(b"GIF89a")
+        )
+        is_vid_magic = (
+            b"ftyp" in header[4:16]
+            or header.startswith(b"\x1a\x45\xdf\xa3")
+            or header.startswith(b"RIFF")
+            or header.startswith(b"\x00\x00\x00")
+        )
+        if not check_ext:
+            return is_img_magic or is_vid_magic
+
+        ext = fpath.suffix.lower()
+        if ext in IMAGE_EXTS:
+            return is_img_magic
+        if ext in VIDEO_EXTS:
+            return is_vid_magic
+        return False
+    except Exception:
+        return False
+
+
 def _download_direct_url(url: str, dest: Path, timeout: int = 300, progress_cb=None) -> bool:
     """Download a direct URL (e.g. Twitter/TikTok/Instagram CDN MP4 or photo) via urllib with proper headers and retries."""
     headers_variants = []
@@ -1540,6 +1579,10 @@ def _download_direct_url(url: str, dest: Path, timeout: int = 300, progress_cb=N
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if any(bad in ctype for bad in ("text/html", "application/json", "text/plain", "application/xml")):
+                    logger.warning(f"Direct download rejected non-media Content-Type '{ctype}' for {url[:80]}")
+                    continue
                 total = int(resp.headers.get("Content-Length", 0))
                 downloaded = 0
                 with open(dest, "wb") as f:
@@ -1552,7 +1595,13 @@ def _download_direct_url(url: str, dest: Path, timeout: int = 300, progress_cb=N
                         if progress_cb and total > 0:
                             progress_cb(downloaded, total)
                 if dest.exists() and dest.stat().st_size > 0:
-                    return True
+                    if is_valid_media_file(dest, check_ext=False):
+                        return True
+                    logger.warning(f"Direct download produced invalid/empty media file ({dest.name}), discarding")
+                    try:
+                        dest.unlink()
+                    except Exception:
+                        pass
         except Exception as e:
             logger.info(f"Direct download attempt with referer '{headers.get('Referer', 'None')}' failed: {e}")
             if dest.exists():
@@ -2084,6 +2133,67 @@ def get_x_media(url: str) -> tuple[dict, list]:
             return info, media_urls
     except Exception as e:
         logger.warning(f"Syndication API failed for tweet {tweet_id}: {e}")
+
+    # Source 3: vxtwitter.com / fxtwitter.com HTML meta-tag fallback (works even on age-restricted/tombstone tweets)
+    handle = handle_match.group(1) if (handle_match and handle_match.group(1) not in ("i", "status")) else "i"
+    for embed_host in ("https://vxtwitter.com", "https://fxtwitter.com"):
+        try:
+            embed_url = f"{embed_host}/{handle}/status/{tweet_id}"
+            req = urllib.request.Request(
+                embed_url,
+                headers={"User-Agent": "TelegramBot (like TwitterBot)"}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+
+            import html as html_lib
+            from urllib.parse import unquote
+
+            if not info:
+                desc_m = re.search(r'<meta[^>]+(?:property|name)=["\']og:description["\'][^>]+content=["\']([^"\']*)["\']', html, re.I)
+                title_m = re.search(r'<meta[^>]+(?:property|name)=["\']og:title["\'][^>]+content=["\']([^"\']*)["\']', html, re.I)
+                desc_txt = html_lib.unescape(desc_m.group(1)) if desc_m else (html_lib.unescape(title_m.group(1)) if title_m else "")
+                if desc_txt:
+                    info = {"description": desc_txt, "title": desc_txt}
+
+            vid_candidates = []
+            for pat in (
+                r'<meta[^>]+(?:property|name)=["\'](?:og:video|og:video:secure_url|twitter:player:stream)["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+                r'<meta[^>]+content=["\'](https?://[^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:video|og:video:secure_url|twitter:player:stream)["\']',
+            ):
+                for m in re.finditer(pat, html, re.I):
+                    v_u = html_lib.unescape(m.group(1))
+                    if "api.fxtwitter.com/2/go?url=" in v_u:
+                        v_u = unquote(v_u.split("url=", 1)[1])
+                    if v_u not in vid_candidates:
+                        vid_candidates.append(v_u)
+
+            mp4s = [u for u in vid_candidates if ".mp4" in u.lower()]
+            chosen_vids = mp4s[:1] if mp4s else vid_candidates[:1]
+            if chosen_vids:
+                media_urls.extend(chosen_vids)
+                logger.info(f"Embed meta extractor ({embed_host}) found {len(media_urls)} video(s) for tweet {tweet_id}")
+                return info, media_urls
+
+            img_candidates = []
+            for pat in (
+                r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+                r'<meta[^>]+content=["\'](https?://[^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+            ):
+                for m in re.finditer(pat, html, re.I):
+                    i_u = html_lib.unescape(m.group(1))
+                    if any(skip in i_u.lower() for skip in ("video_thumb", "profile_images", "abs.twimg.com")):
+                        continue
+                    if "pbs.twimg.com/media/" in i_u and "name=" not in i_u:
+                        i_u = f"{i_u}?name=orig"
+                    if i_u not in img_candidates:
+                        img_candidates.append(i_u)
+            if img_candidates:
+                media_urls.extend(img_candidates)
+                logger.info(f"Embed meta extractor ({embed_host}) found {len(media_urls)} photo(s) for tweet {tweet_id}")
+                return info, media_urls
+        except Exception as e:
+            logger.info(f"Embed meta extractor ({embed_host}) failed for tweet {tweet_id}: {e}")
 
     return info, media_urls
 
@@ -3689,7 +3799,7 @@ def extract_media(url: str, download_path: Path, chat_id: int, status_msg_id: in
             pass
 
     downloaded_files = [str(convert_webp_to_jpg(fix_media_file_extension(Path(fp)))) for fp in downloaded_files if os.path.exists(fp)]
-    downloaded_files = [fp for fp in downloaded_files if fp.lower().endswith(VIDEO_EXTS + IMAGE_EXTS)]
+    downloaded_files = [fp for fp in downloaded_files if fp.lower().endswith(VIDEO_EXTS + IMAGE_EXTS) and is_valid_media_file(Path(fp))]
     downloaded_files = dedupe_thumbnails(downloaded_files)
 
     if not downloaded_files:
@@ -4424,6 +4534,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, force_u
             await safe_edit(status_msg, f"⬆️ تجهيز {len(file_paths)} ملف للرفع...")
 
             file_paths = [str(convert_webp_to_jpg(fix_media_file_extension(Path(fp)))) for fp in file_paths if os.path.exists(fp)]
+            file_paths = [fp for fp in file_paths if is_valid_media_file(Path(fp))]
             # Deduplicate paths to strictly avoid sending the same video twice
             dedup_paths = []
             for fp in file_paths:
