@@ -57,7 +57,7 @@ AUTHORIZED_USER_ID = int(os.getenv("AUTHORIZED_USER_ID", "0").strip().strip('"')
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "./downloads").strip().strip('"').strip("'"))
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip().strip('"').strip("'")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
-BOT_VERSION = "v4.2-disk-cleanup-and-no-partial-uploads"
+BOT_VERSION = "v4.3-retry-command-and-disk-fix"
 
 DB_PATH = Path("archive.db")
 
@@ -3945,6 +3945,51 @@ async def quality_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_message(update.callback_query, text, reply_markup=markup, parse_mode="Markdown")
 
 
+async def retry_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Re-download and re-archive the last N items from archive.db (default 4, max 20)."""
+    if not update.effective_user or not is_authorized(update.effective_user.id):
+        return
+    count = 4
+    if context.args:
+        try:
+            count = max(1, min(20, int(context.args[0].strip())))
+        except ValueError:
+            await update.message.reply_text("استخدم الأمر هكذا: /retry أو /retry 5 (بحد أقصى 20)")
+            return
+
+    rows = []
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, post_id, source_url FROM archive ORDER BY id DESC LIMIT ?",
+                (count,)
+            ).fetchall()
+            rows = [dict(r) for r in reversed(rows) if r["source_url"]]
+            if rows:
+                ids = [r["id"] for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(f"DELETE FROM archive WHERE id IN ({placeholders})", ids)
+                conn.commit()
+    except Exception as e:
+        logger.error(f"retry_command DB error: {e}")
+        await update.message.reply_text(f"⚠️ تعذر قراءة الأرشيف: {e}")
+        return
+
+    if not rows:
+        await update.message.reply_text("لا توجد روابط مسجلة في الأرشيف لإعادة تحميلها.")
+        return
+
+    await update.message.reply_text(
+        f"🔄 جاري إعادة تحميل آخر {len(rows)} رابط(روابط) بالتتابع..."
+    )
+    for r in rows:
+        try:
+            await handle_url(update, context, force_url=r["source_url"])
+        except Exception as e:
+            logger.error(f"retry_command failed for {r['source_url']}: {e}")
+
+
 async def archive_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if chat and chat.type in ("channel", "supergroup"):
@@ -4901,6 +4946,7 @@ def main():
     application.add_handler(CommandHandler("session", session_command))
     application.add_handler(CommandHandler("sessionid", session_command))
     application.add_handler(CommandHandler("channel", archive_command))
+    application.add_handler(CommandHandler("retry", retry_command))
     application.add_handler(CommandHandler("archive", archive_command))
     application.add_handler(CommandHandler("set_archive", archive_command))
     application.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
