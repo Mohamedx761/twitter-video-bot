@@ -57,7 +57,7 @@ AUTHORIZED_USER_ID = int(os.getenv("AUTHORIZED_USER_ID", "0").strip().strip('"')
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "./downloads").strip().strip('"').strip("'"))
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip().strip('"').strip("'")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
-BOT_VERSION = "v4.3-retry-command-and-disk-fix"
+BOT_VERSION = "v4.4-x-autolike-downloader"
 
 DB_PATH = Path("archive.db")
 
@@ -81,6 +81,12 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS seen_x_likes (
+                    tweet_id TEXT PRIMARY KEY,
+                    seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
             conn.execute("""
@@ -119,6 +125,26 @@ def set_target_quality(quality: str):
             logger.info(f"Target quality set to: {quality}")
     except Exception as e:
         logger.error(f"set_target_quality error: {e}")
+
+
+def get_setting(key: str, default: str = "") -> str:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            if row and row[0] is not None:
+                return str(row[0])
+    except Exception:
+        pass
+    return default
+
+
+def set_setting(key: str, value: str):
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
+            conn.commit()
+    except Exception as e:
+        logger.error(f"set_setting error ({key}): {e}")
 
 def get_canonical_post_id(url: str) -> tuple[str, str]:
     """Returns unique (post_id, platform_name) to reliably detect duplicates."""
@@ -2262,6 +2288,155 @@ def get_x_media(url: str) -> tuple[dict, list]:
     return info, media_urls
 
 
+def _load_x_auth_cookies() -> tuple[dict, str]:
+    """Load X/Twitter auth_token, ct0, and numeric user_id from cookies.txt."""
+    cookie_paths = [COOKIES_FILE, "cookies.txt"] if COOKIES_FILE else ["cookies.txt"]
+    cookies = {}
+    for p in cookie_paths:
+        if not p or not Path(p).exists():
+            continue
+        try:
+            for line in Path(p).read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.strip().split("\t")
+                if len(parts) >= 7 and "x.com" in parts[0].lower():
+                    cookies[parts[5]] = parts[6]
+        except Exception as e:
+            logger.warning(f"Failed reading X cookies from {p}: {e}")
+        if cookies.get("auth_token") and cookies.get("ct0"):
+            break
+
+    twid = urllib.parse.unquote(cookies.get("twid", ""))
+    m = re.search(r"u=(\d+)", twid)
+    user_id = m.group(1) if m else ""
+    return cookies, user_id
+
+
+def fetch_x_liked_tweets(count: int = 15) -> tuple[list[dict], str]:
+    """Fetch recent liked tweets containing media from X GraphQL Likes endpoint using cookies.txt.
+    Returns (items, error_msg)."""
+    cookies, user_id = _load_x_auth_cookies()
+    if not cookies.get("auth_token") or not cookies.get("ct0") or not user_id:
+        return [], "كوكيز X (auth_token / ct0 / twid) غير موجودة أو غير مكتملة في cookies.txt. ابعت ملف كوكيز عبر /cookies."
+
+    bearer = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Authorization": f"Bearer {bearer}",
+        "x-csrf-token": cookies["ct0"],
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-active-user": "yes",
+        "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items()),
+    }
+    variables = json.dumps({
+        "userId": user_id,
+        "count": count,
+        "includePromotedContent": False,
+        "withClientEventToken": False,
+        "withBirdwatchNotes": False,
+        "withVoice": True,
+        "withV2Timeline": True,
+    })
+    features = json.dumps({
+        "rweb_tipjar_consumption_enabled": True,
+        "responsive_web_graphql_exclude_directive_enabled": True,
+        "verified_phone_label_enabled": False,
+        "creator_subscriptions_tweet_preview_api_enabled": True,
+        "responsive_web_graphql_timeline_navigation_enabled": True,
+        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+        "communities_web_enable_tweet_community_results_api_enabled": True,
+        "c9s_tweet_anatomy_moderator_badge_enabled": True,
+        "articles_preview_enabled": True,
+        "responsive_web_edit_tweet_api_enabled": True,
+        "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+        "view_counts_everywhere_api_enabled": True,
+        "longform_notetweets_consumption_enabled": True,
+        "responsive_web_twitter_article_tweet_consumption_enabled": True,
+        "tweet_awards_web_tipping_enabled": False,
+        "creator_subscriptions_quote_tweet_preview_api_enabled": False,
+        "freedom_of_speech_not_reach_fetch_enabled": True,
+        "standardized_nudges_misinfo": True,
+        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+        "rweb_video_timestamps_enabled": True,
+        "longform_notetweets_rich_text_read_enabled": True,
+        "longform_notetweets_inline_media_enabled": True,
+        "responsive_web_enhance_cards_enabled": False,
+    })
+
+    api_url = (
+        f"https://x.com/i/api/graphql/ZjyvI1V9gajq5eclHCObzA/Likes"
+        f"?variables={urllib.parse.quote(variables)}&features={urllib.parse.quote(features)}"
+    )
+    try:
+        req = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as he:
+        if he.code in (401, 403):
+            return [], "انتهت صلاحية كوكيز X. يرجى إرسال ملف كوكيز جديد عبر /cookies."
+        return [], f"خطأ من X أثناء فحص اللايكات: HTTP {he.code}"
+    except Exception as e:
+        return [], f"تعذر الاتصال بـ X لفحص اللايكات: {e}"
+
+    instructions = (
+        data.get("data", {})
+        .get("user", {})
+        .get("result", {})
+        .get("timeline", {})
+        .get("timeline", {})
+        .get("instructions", [])
+    )
+    items = []
+    target_q = get_target_quality()
+    for inst in instructions:
+        for entry in inst.get("entries", []):
+            res = (entry.get("content") or {}).get("itemContent", {}).get("tweet_results", {}).get("result", {})
+            if res.get("__typename") == "TweetWithVisibilityResults":
+                res = res.get("tweet", {})
+            tid = res.get("rest_id")
+            if not tid:
+                continue
+            user_res = (res.get("core") or {}).get("user_results", {}).get("result", {})
+            screen_name = (user_res.get("core") or {}).get("screen_name") or (user_res.get("legacy") or {}).get("screen_name") or "i"
+            legacy = res.get("legacy") or {}
+            media_list = (legacy.get("extended_entities") or {}).get("media") or (legacy.get("entities") or {}).get("media") or []
+            if not media_list:
+                continue
+
+            media_urls = []
+            for m in media_list:
+                m_type = m.get("type", "")
+                if m_type == "photo":
+                    u = m.get("media_url_https", "")
+                    if u:
+                        if "name=" not in u:
+                            u = f"{u}?name=orig"
+                        if u not in media_urls:
+                            media_urls.append(u)
+                elif m_type in ("video", "animated_gif"):
+                    variants = (m.get("video_info") or {}).get("variants", [])
+                    chosen = choose_twitter_video_url(variants, target_q)
+                    if not chosen and variants:
+                        for v in variants:
+                            vu = v.get("url", "")
+                            if vu and ".m3u8" not in vu:
+                                chosen = vu
+                                break
+                    if chosen and chosen not in media_urls:
+                        media_urls.append(chosen)
+
+            if media_urls:
+                items.append({
+                    "tweet_id": str(tid),
+                    "screen_name": screen_name,
+                    "url": f"https://x.com/{screen_name}/status/{tid}",
+                    "description": legacy.get("full_text", ""),
+                    "media_urls": media_urls,
+                })
+    return items, ""
+
+
 def resolve_tiktok_url(url: str) -> str:
     """Follow HTTP redirects for shortlinks (vm/vt/lite.tiktok.com, /t/) to get canonical URL."""
     if not any(d in url.lower() for d in ("vm.tiktok.com", "vt.tiktok.com", "lite.tiktok.com", "tiktok.com/t/")):
@@ -3895,8 +4070,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update.effective_user.id):
         await update.message.reply_text("Bot is for personal use only.")
         return
+    if update.effective_chat:
+        set_setting("x_autolike_chat_id", str(update.effective_chat.id))
     arch_ch = get_archive_channel()
     arch_status = f"قناة الأرشيف: <code>{arch_ch}</code> ✅" if arch_ch else "قناة الأرشيف: غير مربوطة (حول أي رسالة من قناتك لربطها تلقائياً)"
+    autolike_on = get_setting("x_autolike_enabled", "false") == "true"
+    autolike_status = "مفعّل ✅" if autolike_on else "متوقف ⏸️"
     await update.message.reply_text(
         "Send me a link and I will download it.\n\n"
         "Supported:\n"
@@ -3905,6 +4084,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "- Facebook videos and reels\n"
         "- TikTok videos and photo albums (Photo & Video Albums 📸🎬)\n\n"
         f"🎯 جودة التحميل الافتراضية: <b>{get_target_quality()}p HD</b> (لتغييرها: /quality)\n"
+        f"❤️ التحميل التلقائي من لايكات X: <b>{autolike_status}</b> (/autolike | /likes)\n"
         f"🤖 الإصدار النشط: {BOT_VERSION}\n"
         f"📁 {arch_status}",
         parse_mode="HTML",
@@ -3943,6 +4123,171 @@ async def quality_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
     elif update.callback_query:
         await safe_edit_message(update.callback_query, text, reply_markup=markup, parse_mode="Markdown")
+
+
+async def process_x_liked_tweets(bot, chat_id: int, seed_only: bool = False) -> tuple[int, int, str]:
+    """Check X Likes and download any newly liked media tweets.
+    Returns (downloaded_count, seeded_count, error_msg)."""
+    loop = asyncio.get_running_loop()
+    items, err = await loop.run_in_executor(None, fetch_x_liked_tweets, 15)
+    if err:
+        return 0, 0, err
+    if not items:
+        return 0, 0, ""
+
+    with sqlite3.connect(DB_PATH) as conn:
+        seeded_before = conn.execute("SELECT COUNT(*) FROM seen_x_likes").fetchone()[0] > 0
+        if not seeded_before or seed_only:
+            for it in items:
+                conn.execute("INSERT OR IGNORE INTO seen_x_likes (tweet_id) VALUES (?)", (it["tweet_id"],))
+            conn.commit()
+            return 0, len(items), ""
+
+        seen_rows = conn.execute("SELECT tweet_id FROM seen_x_likes").fetchall()
+        seen_set = {r[0] for r in seen_rows}
+
+    new_items = [it for it in reversed(items) if it["tweet_id"] not in seen_set]
+    if not new_items:
+        return 0, 0, ""
+
+    downloaded_count = 0
+    use_local = os.getenv("USE_LOCAL_SERVER", "false").lower() == "true"
+
+    for it in new_items[:5]:
+        tid = it["tweet_id"]
+        url = it["url"]
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("INSERT OR IGNORE INTO seen_x_likes (tweet_id) VALUES (?)", (tid,))
+            conn.commit()
+
+        canonical_id = f"x_{tid}"
+        if is_post_archived(canonical_id):
+            continue
+
+        req_dir = DOWNLOAD_DIR / f"req_like_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            async with _download_semaphore:
+                file_paths = []
+                for idx, mu in enumerate(it["media_urls"]):
+                    fp = await loop.run_in_executor(None, download_image_ytdlp, mu, req_dir, idx)
+                    if fp and os.path.exists(fp):
+                        fp_clean = str(convert_webp_to_jpg(fix_media_file_extension(Path(fp))))
+                        if is_valid_media_file(Path(fp_clean)):
+                            file_paths.append(fp_clean)
+
+                if not file_paths:
+                    continue
+
+                caption = f"❤️ من لايكات X:\n{it['description']}" if it.get("description") else f"❤️ من لايكات X:\n{url}"
+                prepared_items = []
+                for fp in file_paths:
+                    if fp.lower().endswith(IMAGE_EXTS):
+                        prepared_items.append((fp, "photo"))
+                    elif fp.lower().endswith(VIDEO_EXTS):
+                        file_mb = os.path.getsize(fp) / (1024 * 1024)
+                        if file_mb > 1000.0:
+                            parts = await loop.run_in_executor(None, split_video_into_halves, fp, req_dir)
+                            for p_idx, p in enumerate(parts, 1):
+                                half_name = "النصف الأول" if p_idx == 1 else "النصف الثاني"
+                                p_cap = f"{caption}\n\n📦 جزء {p_idx} من {len(parts)} ({half_name})"
+                                prepared_items.append((p, "video", p_cap))
+                        elif use_local:
+                            await loop.run_in_executor(None, ensure_faststart, fp)
+                            prepared_items.append((fp, "video"))
+                        elif file_mb <= 48.0:
+                            prepared_items.append((fp, "video"))
+                        else:
+                            parts = await loop.run_in_executor(None, split_video, fp, req_dir, 42.0)
+                            for p_idx, p in enumerate(parts, 1):
+                                p_cap = f"{caption}\n\n📦 جزء {p_idx} من {len(parts)}"
+                                prepared_items.append((p, "video", p_cap))
+
+                if not prepared_items:
+                    continue
+
+                video_meta_cache = {}
+                thumb_cache = {}
+                for item_data in prepared_items:
+                    if item_data[1] == "video":
+                        p = item_data[0]
+                        video_meta_cache[p] = await loop.run_in_executor(None, get_video_metadata, p)
+                        thumb_cache[p] = await loop.run_in_executor(None, extract_thumbnail, p)
+
+                sends, _ = await send_media_to_target(
+                    bot, chat_id, prepared_items, caption, video_meta_cache, thumb_cache, loop
+                )
+                if sends > 0:
+                    downloaded_count += 1
+                    save_archive_item(canonical_id, "X_Twitter", url, caption=it.get("description", ""))
+                    arch_ch = get_archive_channel()
+                    if arch_ch:
+                        ch_caption = f"🔗 {url}\n\n" + (f"{it['description'][:350]}\n\n" if it.get("description") else "") + "#X_Twitter #AutoLike"
+                        try:
+                            await send_media_to_target(
+                                bot, arch_ch, prepared_items, ch_caption, video_meta_cache, thumb_cache, loop
+                            )
+                        except Exception as ce:
+                            logger.error(f"AutoLike archive forward failed: {ce}")
+        except Exception as e:
+            logger.error(f"AutoLike failed for {url}: {e}")
+        finally:
+            shutil.rmtree(req_dir, ignore_errors=True)
+
+    return downloaded_count, 0, ""
+
+
+async def autolike_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Enable, disable, or inspect automatic X Likes downloader (/autolike on|off)."""
+    if not update.effective_user or not is_authorized(update.effective_user.id):
+        return
+    if update.effective_chat:
+        set_setting("x_autolike_chat_id", str(update.effective_chat.id))
+
+    arg = context.args[0].strip().lower() if context.args else ""
+    if arg in ("on", "enable", "1", "تشغيل"):
+        set_setting("x_autolike_enabled", "true")
+        _, seeded, err = await process_x_liked_tweets(context.bot, update.effective_chat.id, seed_only=True)
+        if err:
+            await update.message.reply_text(f"⚠️ تم تفعيل الميزة لكن فشل الاتصال بـ X حالياً:\n{err}")
+        else:
+            await update.message.reply_text(
+                f"✅ <b>تم تفعيل التحميل التلقائي من لايكات X!</b>\n"
+                f"📌 تم حفظ {seeded} لايك حالي كنقطة بداية (مش هيتحملوا من جديد).\n"
+                f"⏱️ من الآن، أي فيديو أو صورة تعملهم Like على X هيتحملوا تلقائياً كل 3 دقائق.\n"
+                f"💡 تقدر كمان تبعت /likes في أي وقت للفحص الفوري.",
+                parse_mode="HTML",
+            )
+    elif arg in ("off", "disable", "0", "ايقاف", "إيقاف"):
+        set_setting("x_autolike_enabled", "false")
+        await update.message.reply_text("⏸️ تم إيقاف التحميل التلقائي من لايكات X.")
+    else:
+        status = "مفعّل ✅" if get_setting("x_autolike_enabled", "false") == "true" else "متوقف ⏸️"
+        await update.message.reply_text(
+            f"❤️ <b>التحميل التلقائي من لايكات X:</b> {status}\n\n"
+            f"• للتشغيل: <code>/autolike on</code>\n"
+            f"• للإيقاف: <code>/autolike off</code>\n"
+            f"• للفحص الفوري الآن: <code>/likes</code>",
+            parse_mode="HTML",
+        )
+
+
+async def likes_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually check X Likes right now and download any newly liked media."""
+    if not update.effective_user or not is_authorized(update.effective_user.id):
+        return
+    if update.effective_chat:
+        set_setting("x_autolike_chat_id", str(update.effective_chat.id))
+    msg = await update.message.reply_text("🔍 جاري فحص آخر لايكاتك على X...")
+    dl_count, seeded, err = await process_x_liked_tweets(context.bot, update.effective_chat.id, seed_only=False)
+    if err:
+        await safe_edit_message(msg, f"⚠️ {err}")
+    elif seeded > 0:
+        await safe_edit_message(msg, f"📌 تم تسجيل آخر {seeded} لايك كبداية. اعمل لايك جديد على X وبعدها ابعت /likes أو فعّل /autolike on!")
+    elif dl_count > 0:
+        await safe_edit_message(msg, f"✅ تم تحميل وإرسال {dl_count} منشور(ات) جديد(ة) من لايكات X!")
+    else:
+        await safe_edit_message(msg, "✅ لا توجد لايكات جديدة تحتوي على ميديا منذ آخر فحص.")
 
 
 async def retry_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4888,6 +5233,19 @@ def main():
             await check_and_restore_local_server(context.bot)
         application.job_queue.run_repeating(_local_server_watchdog_job, interval=25, first=10)
 
+    if application.job_queue:
+        async def _x_autolike_job(context: ContextTypes.DEFAULT_TYPE):
+            if get_setting("x_autolike_enabled", "false") != "true":
+                return
+            chat_id_str = get_setting("x_autolike_chat_id", "") or (str(AUTHORIZED_USER_ID) if AUTHORIZED_USER_ID else "")
+            if not chat_id_str:
+                return
+            try:
+                await process_x_liked_tweets(context.bot, int(chat_id_str), seed_only=False)
+            except Exception as e:
+                logger.warning(f"[_x_autolike_job] error: {e}")
+        application.job_queue.run_repeating(_x_autolike_job, interval=180, first=45)
+
     async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         global _consecutive_connect_errors
         err = context.error
@@ -4947,6 +5305,8 @@ def main():
     application.add_handler(CommandHandler("sessionid", session_command))
     application.add_handler(CommandHandler("channel", archive_command))
     application.add_handler(CommandHandler("retry", retry_command))
+    application.add_handler(CommandHandler("autolike", autolike_command))
+    application.add_handler(CommandHandler("likes", likes_command))
     application.add_handler(CommandHandler("archive", archive_command))
     application.add_handler(CommandHandler("set_archive", archive_command))
     application.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
