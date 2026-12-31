@@ -57,7 +57,7 @@ AUTHORIZED_USER_ID = int(os.getenv("AUTHORIZED_USER_ID", "0").strip().strip('"')
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "./downloads").strip().strip('"').strip("'"))
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip().strip('"').strip("'")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
-BOT_VERSION = "v4.4-x-autolike-downloader"
+BOT_VERSION = "v4.5-x-autolike-photos-fix"
 
 DB_PATH = Path("archive.db")
 
@@ -2313,7 +2313,7 @@ def _load_x_auth_cookies() -> tuple[dict, str]:
     return cookies, user_id
 
 
-def fetch_x_liked_tweets(count: int = 15) -> tuple[list[dict], str]:
+def fetch_x_liked_tweets(count: int = 25) -> tuple[list[dict], str]:
     """Fetch recent liked tweets containing media from X GraphQL Likes endpoint using cookies.txt.
     Returns (items, error_msg)."""
     cookies, user_id = _load_x_auth_cookies()
@@ -2401,6 +2401,12 @@ def fetch_x_liked_tweets(count: int = 15) -> tuple[list[dict], str]:
             screen_name = (user_res.get("core") or {}).get("screen_name") or (user_res.get("legacy") or {}).get("screen_name") or "i"
             legacy = res.get("legacy") or {}
             media_list = (legacy.get("extended_entities") or {}).get("media") or (legacy.get("entities") or {}).get("media") or []
+            if not media_list:
+                rt_res = ((legacy.get("retweeted_status_result") or {}).get("result") or {})
+                if rt_res.get("__typename") == "TweetWithVisibilityResults":
+                    rt_res = rt_res.get("tweet", {})
+                rt_legacy = rt_res.get("legacy") or {}
+                media_list = (rt_legacy.get("extended_entities") or {}).get("media") or (rt_legacy.get("entities") or {}).get("media") or []
             if not media_list:
                 continue
 
@@ -4129,7 +4135,7 @@ async def process_x_liked_tweets(bot, chat_id: int, seed_only: bool = False) -> 
     """Check X Likes and download any newly liked media tweets.
     Returns (downloaded_count, seeded_count, error_msg)."""
     loop = asyncio.get_running_loop()
-    items, err = await loop.run_in_executor(None, fetch_x_liked_tweets, 15)
+    items, err = await loop.run_in_executor(None, fetch_x_liked_tweets, 25)
     if err:
         return 0, 0, err
     if not items:
@@ -4153,9 +4159,10 @@ async def process_x_liked_tweets(bot, chat_id: int, seed_only: bool = False) -> 
     downloaded_count = 0
     use_local = os.getenv("USE_LOCAL_SERVER", "false").lower() == "true"
 
-    for it in new_items[:5]:
+    for it in new_items[:15]:
         tid = it["tweet_id"]
         url = it["url"]
+        logger.info(f"[AutoLike] Processing liked tweet {url} ({len(it['media_urls'])} media URL(s))")
         with sqlite3.connect(DB_PATH) as conn:
             conn.execute("INSERT OR IGNORE INTO seen_x_likes (tweet_id) VALUES (?)", (tid,))
             conn.commit()
